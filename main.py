@@ -1,10 +1,12 @@
-import json
+import asyncio
 import os
-import signal
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from contextlib import asynccontextmanager
 
 import structlog
+import uvicorn
+from fastapi import FastAPI, Response, status
+from fastapi.responses import JSONResponse
 
 from common.config import Settings
 from common.logger import setup_logging
@@ -16,45 +18,7 @@ from services.process import ProcessMessage
 logger = structlog.get_logger()
 
 
-def start_health_server(
-    health_state: dict,
-    port: int = 8080,
-) -> tuple[ThreadingHTTPServer, threading.Thread]:
-    class HealthHandler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            if self.path in ("/healthz", "/health"):
-                is_healthy = bool(health_state.get("ready", False)) and not bool(
-                    health_state.get("stopping", False)
-                )
-                status_code = 200 if is_healthy else 503
-                body = json.dumps(
-                    {
-                        "status": "ok" if is_healthy else "unhealthy",
-                        "ready": bool(health_state.get("ready", False)),
-                        "stopping": bool(health_state.get("stopping", False)),
-                    }
-                ).encode("utf-8")
-                self.send_response(status_code)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
-
-            self.send_response(404)
-            self.end_headers()
-
-        def log_message(self, format: str, *args) -> None:  # noqa: A002
-            # 避免每次 healthcheck 都洗版 stdout
-            return
-
-    server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    return server, thread
-
-
-def create_app(stats: RouterStats) -> tuple[ProcessMessage, Settings]:
+def create_use_case(stats: RouterStats) -> tuple[ProcessMessage, Settings]:
     settings = Settings()
     setup_logging(settings.log_level)
 
@@ -73,57 +37,83 @@ def create_app(stats: RouterStats) -> tuple[ProcessMessage, Settings]:
     use_case = ProcessMessage(
         message_source=pubsub_adapter,
         publisher=publisher_adapter,
-        stats=stats,  # 傳入 ProcessMessage 進行計數與錯誤紀錄
+        stats=stats,
     )
 
     logger.info("Application initialized successfully")
-
     return use_case, settings
 
 
-def main() -> None:
+def create_app() -> FastAPI:
     stats = RouterStats()
-    app, settings = create_app(stats)
-
-    port = int(os.environ.get("PORT", "8080"))
     health_state = {"ready": False, "stopping": False}
-    health_server, health_thread = start_health_server(health_state=health_state, port=port)
-    logger.info("Healthcheck server started", port=port, path="/healthz")
 
-    shutdown_event = threading.Event()
-    heartbeat_stop_event = threading.Event()
-    heartbeat_thread = start_heartbeat_loop(
-        stats=stats,
-        stop_event=heartbeat_stop_event,
-        interval_sec=60,
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        heartbeat_stop_event = threading.Event()
+        heartbeat_thread = start_heartbeat_loop(
+            stats=stats,
+            stop_event=heartbeat_stop_event,
+            interval_sec=60,
+        )
+        use_case: ProcessMessage | None = None
+
+        try:
+            use_case, settings = await asyncio.to_thread(create_use_case, stats)
+            app.state.settings = settings
+            app.state.use_case = use_case
+            app.state.stats = stats
+
+            # 若 app.run() 為阻塞式呼叫，改用 to_thread 避免卡住 ASGI event loop
+            await asyncio.to_thread(use_case.run)
+            health_state["ready"] = True
+            logger.info("Application is ready")
+            yield
+        except Exception as e:
+            health_state["ready"] = False
+            logger.exception("Fatal error during application runtime", error=str(e))
+            raise
+        finally:
+            logger.info("Initiating graceful shutdown...")
+            health_state["stopping"] = True
+            health_state["ready"] = False
+
+            heartbeat_stop_event.set()
+            if use_case is not None:
+                await asyncio.to_thread(use_case.stop)
+
+            await asyncio.to_thread(heartbeat_thread.join, 5)
+            logger.info("Shutdown complete.")
+
+    app = FastAPI(title="PubSub Worker Service", lifespan=lifespan)
+
+    @app.get("/health", include_in_schema=False)
+    async def healthcheck() -> Response:
+        is_healthy = bool(health_state["ready"]) and not bool(health_state["stopping"])
+        payload = {
+            "status": "ok" if is_healthy else "unhealthy",
+            "ready": bool(health_state["ready"]),
+            "stopping": bool(health_state["stopping"]),
+        }
+        http_status = status.HTTP_200_OK if is_healthy else status.HTTP_503_SERVICE_UNAVAILABLE
+        return JSONResponse(content=payload, status_code=http_status)
+
+    return app
+
+
+app = create_app()
+
+
+def main() -> None:
+    port = int(os.environ.get("PORT", "8080"))
+    log_level = os.environ.get("LOG_LEVEL", "info").lower()
+    uvicorn.run(
+        "main:app",
+        host="0.0.0.0",
+        port=port,
+        log_level=log_level,
+        access_log=False,  # 避免每次 healthcheck 洗版 log
     )
-
-    def _signal_handler(*_):
-        logger.info("Shutdown signal received. Stopping application...")
-        health_state["stopping"] = True
-        shutdown_event.set()
-
-    signal.signal(signal.SIGINT, _signal_handler)
-    signal.signal(signal.SIGTERM, _signal_handler)
-
-    try:
-        app.run()
-        health_state["ready"] = True
-        shutdown_event.wait()
-    except Exception as e:
-        health_state["ready"] = False
-        logger.exception("Fatal error during application runtime", error=str(e))
-    finally:
-        logger.info("Initiating graceful shutdown...")
-        health_state["stopping"] = True
-        health_state["ready"] = False
-        heartbeat_stop_event.set()
-        app.stop()
-        heartbeat_thread.join(timeout=5)
-        health_server.shutdown()
-        health_server.server_close()
-        health_thread.join(timeout=5)
-        logger.info("Shutdown complete.")
 
 
 if __name__ == "__main__":
