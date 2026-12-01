@@ -17,12 +17,10 @@ class Settings(BaseSettings):
 
     # GCP
     project_id: str = Field(..., min_length=1)
-    main_topic: str = Field(..., min_length=1)
     main_subscription: str = Field(..., min_length=1)
-    dlq_subscription: str = Field(..., min_length=1)
 
     # PubSub
-    pubsub_max_messages: int = 500
+    pubsub_max_messages: int = 300
 
     def __init__(self):
         super().__init__()

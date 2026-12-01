@@ -1,0 +1,24 @@
+ksa:
+namespace:
+service_pool:
+
+ENV: "test"
+PROJECT_ID: "gcp-20261001-001"
+serverName: pubsub-router
+command: "python main.py"
+replicas: 1
+
+requestCPU: "50m"
+requestMemory: "256Mi"
+limitCPU: "400m"
+limitMemory: "512Mi"
+
+jobEnv:
+  ENV: "test"
+  PROJECT_ID: "gcp-20261001-001"
+  MAIN_SUBSCRIPTION: "test-signoz-gcp-topic-sub"
+
+
+
+service:
+  enabled: false

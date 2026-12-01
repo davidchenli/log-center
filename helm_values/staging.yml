@@ -1,0 +1,23 @@
+ksa:
+namespace:
+service_pool:
+
+ENV: "staging"
+PROJECT_ID: "gcp-20261001-002"
+serverName: pubsub-router
+command: "python main.py"
+replicas: 1
+
+requestCPU: "50m"
+requestMemory: "256Mi"
+limitCPU: "400m"
+limitMemory: "512Mi"
+
+jobEnv:
+  ENV: "staging"
+  PROJECT_ID: "gcp-20261001-002"
+  MAIN_SUBSCRIPTION: "staging-signoz-gcp-topic-sub"
+
+
+service:
+  enabled: false

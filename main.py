@@ -1,12 +1,7 @@
-import asyncio
-import os
+import signal
 import threading
-from contextlib import asynccontextmanager
 
 import structlog
-import uvicorn
-from fastapi import FastAPI, Response, status
-from fastapi.responses import JSONResponse
 
 from common.config import Settings
 from common.logger import setup_logging
@@ -44,76 +39,76 @@ def create_use_case(stats: RouterStats) -> tuple[ProcessMessage, Settings]:
     return use_case, settings
 
 
-def create_app() -> FastAPI:
-    stats = RouterStats()
-    health_state = {"ready": False, "stopping": False}
-
-    @asynccontextmanager
-    async def lifespan(app: FastAPI):
-        heartbeat_stop_event = threading.Event()
-        heartbeat_thread = start_heartbeat_loop(
-            stats=stats,
-            stop_event=heartbeat_stop_event,
-            interval_sec=60,
-        )
-        use_case: ProcessMessage | None = None
-
-        try:
-            use_case, settings = await asyncio.to_thread(create_use_case, stats)
-            app.state.settings = settings
-            app.state.use_case = use_case
-            app.state.stats = stats
-
-            # 若 app.run() 為阻塞式呼叫，改用 to_thread 避免卡住 ASGI event loop
-            await asyncio.to_thread(use_case.run)
-            health_state["ready"] = True
-            logger.info("Application is ready")
-            yield
-        except Exception as e:
-            health_state["ready"] = False
-            logger.exception("Fatal error during application runtime", error=str(e))
-            raise
-        finally:
-            logger.info("Initiating graceful shutdown...")
-            health_state["stopping"] = True
-            health_state["ready"] = False
-
-            heartbeat_stop_event.set()
-            if use_case is not None:
-                await asyncio.to_thread(use_case.stop)
-
-            await asyncio.to_thread(heartbeat_thread.join, 5)
-            logger.info("Shutdown complete.")
-
-    app = FastAPI(title="PubSub Worker Service", lifespan=lifespan)
-
-    @app.get("/health", include_in_schema=False)
-    async def healthcheck() -> Response:
-        is_healthy = bool(health_state["ready"]) and not bool(health_state["stopping"])
-        payload = {
-            "status": "ok" if is_healthy else "unhealthy",
-            "ready": bool(health_state["ready"]),
-            "stopping": bool(health_state["stopping"]),
-        }
-        http_status = status.HTTP_200_OK if is_healthy else status.HTTP_503_SERVICE_UNAVAILABLE
-        return JSONResponse(content=payload, status_code=http_status)
-
-    return app
-
-
-app = create_app()
-
-
 def main() -> None:
-    port = int(os.environ.get("PORT", "8080"))
-    log_level = os.environ.get("LOG_LEVEL", "info").lower()
-    uvicorn.run(
-        "main:app",
-        host="0.0.0.0",
-        port=port,
-        log_level=log_level,
-        access_log=False,  # 避免每次 healthcheck 洗版 log
+    stats = RouterStats()
+    stop_event = threading.Event()
+    heartbeat_stop_event = threading.Event()
+    heartbeat_thread = start_heartbeat_loop(
+        stats=stats,
+        stop_event=heartbeat_stop_event,
+        interval_sec=60,
     )
+
+    use_case: ProcessMessage | None = None
+    worker_thread: threading.Thread | None = None
+
+    def request_shutdown(reason: str, signum: int | None = None) -> None:
+        if stop_event.is_set():
+            return
+        logger.info("Initiating shutdown...", reason=reason, signal=signum)
+        stop_event.set()
+        # 即使 use_case.run() 在底層為阻塞式呼叫，收到訊號時也立即觸發 stop() 解除阻塞
+        if use_case is not None:
+            use_case.stop()
+
+    def handle_signal(signum: int, _frame) -> None:
+        request_shutdown(reason="signal", signum=signum)
+
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
+
+    try:
+        use_case, _settings = create_use_case(stats)
+
+        def run_worker() -> None:
+            try:
+                use_case.run()
+            except Exception as exc:
+                logger.exception("Worker loop exited with error", error=str(exc))
+                request_shutdown(reason="worker_error")
+
+        worker_thread = threading.Thread(target=run_worker, name="pubsub-worker", daemon=False)
+        worker_thread.start()
+        logger.info("Application is running")
+
+        # 主執行緒等待停止訊號或 worker 提前結束
+        while not stop_event.is_set():
+            if worker_thread is not None and not worker_thread.is_alive():
+                request_shutdown(reason="worker_exited")
+                break
+            stop_event.wait(timeout=1.0)
+
+    except Exception as exc:
+        logger.exception("Fatal error during application runtime", error=str(exc))
+        request_shutdown(reason="fatal_exception")
+        raise
+    finally:
+        stop_event.set()
+        heartbeat_stop_event.set()
+
+        if use_case is not None:
+            try:
+                use_case.stop()
+            except Exception as exc:
+                logger.error("Error while stopping use_case", error=str(exc))
+
+        if worker_thread is not None and worker_thread.is_alive():
+            worker_thread.join(timeout=15)
+            if worker_thread.is_alive():
+                logger.warning("Worker thread did not exit within timeout")
+
+        heartbeat_thread.join(timeout=5)
+        logger.info("Shutdown complete.")
 
 
 if __name__ == "__main__":
