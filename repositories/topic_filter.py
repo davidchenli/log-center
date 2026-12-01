@@ -57,6 +57,7 @@ class TopicResolver:
         rules: list[RouterRule] | None = None,
     ) -> None:
         self.settings = settings or Settings()
+        self.dlq_topic = f"{self.settings.env}-dlq"
         self.alert_topic = f"{self.settings.env}-alert-msg"
         self.topic_dict = {
             "internal_http_lb_rule": f"{self.settings.env}-internal-gw-topic",
@@ -159,7 +160,7 @@ class TopicResolver:
 
         return False
 
-    def resolve_target_topic(self, stats, payload: Payload) -> str | None:
+    def resolve_target_topic(self, stats, payload: Payload) -> str:
         for rule in self.rules:
             if rule.matcher(payload):
                 topic = rule.resolve_topic(payload, self)
@@ -167,7 +168,9 @@ class TopicResolver:
                     if rule.metric_key and stats is not None:
                         stats.inc(rule.metric_key)
                     return topic
-        return None
+        if stats is not None:
+            stats.inc("dlq")
+        return self.dlq_topic
 
 
 def build_resolver(
